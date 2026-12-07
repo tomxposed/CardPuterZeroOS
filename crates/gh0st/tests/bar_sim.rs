@@ -549,9 +549,9 @@ fn the_right_button_opens_home_s_menu_as_8_does_and_a_row_click_runs_it() {
     let s = many("rmenu", 3);
     let t = theme();
     let (x, y) = tile(1);
-    // The menu fills the body, as key 8 opens it. The third row is Layout.
+    // The menu fills the body, as key 8 opens it. The fourth row is Layout.
     let body = gh0st_ui::widgets::body(&t);
-    let ly = body.y + 2 * t.m.menu_row_h + t.m.menu_row_h / 2;
+    let ly = body.y + 3 * t.m.menu_row_h + t.m.menu_row_h / 2;
     let keys = format!("wait 600\nrclick {x} {y}\nwait 200\nclick 40 {ly}\nwait 300\n");
     let (_, shell) = s.run(&keys);
     assert!(shell.contains(&format!("home menu at {x} {y}")), "{shell}");

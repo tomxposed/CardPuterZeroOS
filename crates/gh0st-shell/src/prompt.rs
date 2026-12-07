@@ -33,6 +33,9 @@ pub enum Origin {
     /// An app about to open declares what is off until the user says
     /// (`X-Gh0st-Permissions`), by its desktop file.
     Launch(String),
+    /// Delete in home's menu: the root helper wants the user's password,
+    /// and checks it itself.
+    Delete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +67,9 @@ pub enum Action {
     /// The old password goes straight to the daemon: the system no longer
     /// knows it.
     Old(Vec<u8>),
+    /// The password goes to the root helper, which checks it. The caller
+    /// wipes it.
+    Helper(Vec<u8>),
     /// An approval, for a daemon prompt or a portal request.
     Answer(Origin, Answer),
     /// Esc: no answer.
@@ -272,6 +278,9 @@ impl Prompts {
                         return Action::Old(pw);
                     }
                     self.checking = true;
+                    if a.origin == Origin::Delete {
+                        return Action::Helper(pw);
+                    }
                     return Action::Check(pw);
                 }
                 if k.is(code::BACKSPACE) {
@@ -335,6 +344,7 @@ pub fn bar(origin: &Origin) -> (&'static str, &'static str) {
         Origin::Portal(_, "shot") => ("camera", "Screenshot"),
         Origin::Portal(_, "color") => ("palette", "Pick a colour"),
         Origin::Launch(_) => ("keyboard", "Permissions"),
+        Origin::Delete => ("trash-2", "Delete"),
         _ => ("key-round", "Keyring"),
     }
 }
@@ -344,6 +354,8 @@ impl View<'_> {
         match (&self.ask.origin, &self.ask.kind) {
             (Origin::Stale, _) => "Update the keyring",
             (Origin::Launch(_), _) => "Direct keyboard?",
+            // The card every app asks a root change with (design.md).
+            (Origin::Delete, _) => "Password required",
             (_, Kind::Password { reason, .. }) if reason.contains(" wants to show ") => {
                 "Show a secret"
             }
@@ -430,6 +442,8 @@ pub fn draw_marked(
             true,
             None,
         ),
+        // The title and the field, nothing else, as in every app.
+        (Origin::Delete, _) => (Vec::new(), true, None),
         (_, Kind::Password { reason, .. }) => (wrap(t.f.small, reason, inner, 2), true, None),
         (Origin::Portal(_, "wallpaper" | "shot"), Kind::Approve { app, .. }) => (
             wrap(t.f.body, &format!("{app} asks."), inner, 1),
@@ -475,10 +489,13 @@ pub fn draw_marked(
     let body = widgets::card(c, t, r, v.title(), t.c.accent);
     mark(r, "");
     let mut y = body.y;
+    // The root helper's card has the SDK's words, so it reads as in an app.
+    let helper = v.ask.origin == Origin::Delete;
     if field {
         let fr = Rect::new(body.x, y, body.w, t.m.field_h);
         let dots = "\u{2022}".repeat(v.typed);
-        widgets::text_field(c, t, fr, &dots, true, !v.checking, "Password");
+        let placeholder = if helper { "Your password" } else { "Password" };
+        widgets::text_field(c, t, fr, &dots, true, !v.checking, placeholder);
         y = match note {
             Some((why, true)) => widgets::field_error(c, t, fr, why),
             Some((word, false)) => widgets::field_note(c, t, fr, word),
@@ -499,12 +516,13 @@ pub fn draw_marked(
     if field {
         let enter = match v.ask.origin {
             Origin::Stale => "update",
+            Origin::Delete => "ok",
             _ => "unlock",
         };
         let hints = [
             Hint {
                 key: "Esc",
-                label: "not now",
+                label: if helper { "cancel" } else { "not now" },
             },
             Hint {
                 key: "Enter",
@@ -700,6 +718,38 @@ mod tests {
             p.key(&key(code::ENTER, None), T),
             Action::Old(b"o".to_vec())
         );
+    }
+
+    /// Delete's password goes to the helper, not the keyring's check; a
+    /// wrong one comes back as a retry, and Esc refuses.
+    #[test]
+    fn the_delete_password_goes_to_the_helper() {
+        let mut p = Prompts::default();
+        p.push(pw(Origin::Delete));
+        p.seen(1000);
+        p.key(&key(30, Some('a')), T);
+        assert_eq!(
+            p.key(&key(code::ENTER, None), T),
+            Action::Helper(b"a".to_vec())
+        );
+        assert!(p.checking);
+        p.push(pw_retry(Origin::Delete));
+        assert!(p.wrong && !p.checking && p.typed() == 0);
+        assert_eq!(
+            p.key(&key(code::ESC, None), T),
+            Action::Dismiss(Origin::Delete)
+        );
+        assert_eq!(bar(&Origin::Delete), ("trash-2", "Delete"));
+    }
+
+    fn pw_retry(origin: Origin) -> Ask {
+        Ask {
+            origin,
+            kind: Kind::Password {
+                reason: String::new(),
+                retry: true,
+            },
+        }
     }
 
     #[test]

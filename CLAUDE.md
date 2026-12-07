@@ -295,3 +295,5 @@ screen of that size, the shell's too.
 Under `--sim` the shell leaves USB drives alone unless `GH0ST_SYS` names a
 fake sysfs tree (with a `mountinfo` file) and `GH0ST_DRIVE_HELPER` a
 stand-in for `gh0st-helper drive`.
+Delete in home's menu runs nothing under `--sim` unless
+`GH0ST_STORE_HELPER` names a stand-in for `gh0st-helper store-remove`.

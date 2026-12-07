@@ -7,6 +7,8 @@
 //! top slot, its clicks on its own screens, and what lands on a linked
 //! app's page forwarded over the link (`mouse.rs`, docs/apps.md).
 
+use crate::confirm::{self, Confirm, What};
+use crate::delete::{self, Deleting, Target};
 use crate::folder_card::{self, FolderCard};
 use crate::hold::{HeldKey, LOCK_HOLD_MS, TabHold};
 use crate::home::{self, Entry, Home, Icon, Layout, Mode, Picture, Size};
@@ -14,7 +16,7 @@ use crate::lock::{self, Lock};
 use crate::mouse::{self, Cursor, Press};
 use crate::notices::{self, Panel};
 use crate::overlay::{self, Overlay};
-use crate::power::{self, Power};
+use crate::power;
 use crate::prompt::{self, Ask, Kind, Origin, Prompts};
 use crate::services::{Said, Services, Which};
 use crate::sound::{self as sounds, Player};
@@ -41,6 +43,7 @@ use gh0st_core::sandbox::{self, Cgroups};
 use gh0st_core::script::{Script, Step};
 use gh0st_core::sound::Sound;
 use gh0st_core::status::{self, Net, Watch};
+use gh0st_core::store;
 use gh0st_core::usage::{self, Sampler};
 use gh0st_ui::display::{Display, Frames};
 use gh0st_ui::drm;
@@ -57,6 +60,8 @@ use std::time::{Instant, SystemTime};
 
 /// How long a paused app may take to stop before its frame is read anyway.
 const STOP_WAIT_MS: u64 = 100;
+/// pkexec runs the root helper by this path (packaging/polkit).
+const HELPER: &str = "/usr/libexec/gh0st-helper";
 /// Mouse buttons that count as Esc held: `Shell::mouse_held`.
 const HELD_LEFT: u8 = 1;
 const HELD_MENU: u8 = 2;
@@ -222,6 +227,8 @@ enum Wake {
     Status,
     /// A notice was posted or removed.
     Notices,
+    /// The Store engine's state, watched only while a delete runs.
+    Store,
 }
 
 /// A helper whose answer the shell is waiting for.
@@ -239,6 +246,8 @@ enum JobKind {
     /// `gh0st-helper drive mount NAME`.
     DriveMount(String),
     DriveTidy,
+    /// `gh0st-helper store-remove PKG`, for Delete in home's menu.
+    Delete,
 }
 
 /// Where keys come from: the keyboard, or a script in `--sim`.
@@ -481,8 +490,10 @@ struct Shell {
     swallow_release: Option<u16>,
     /// Esc held on home: the fill toward the power dialog.
     esc_hold: HeldKey,
-    /// The power dialog over home.
-    power: Option<Power>,
+    /// The held confirm over home: Restart, or Delete an app.
+    confirm: Option<Confirm>,
+    /// Delete in home's menu, from the confirm to the engine's answer.
+    deleting: Option<Deleting>,
     rescan_at: Option<u64>,
     sampler: Sampler,
     /// Next read of the switcher's figures.
@@ -747,7 +758,8 @@ impl Shell {
             home_armed: false,
             swallow_release: None,
             esc_hold: HeldKey::default(),
-            power: None,
+            confirm: None,
+            deleting: None,
             rescan_at: None,
             sampler: Sampler::default(),
             stats_at: None,
@@ -1001,6 +1013,7 @@ impl Shell {
                 self.drives.tidied();
                 self.scan_drives();
             }
+            JobKind::Delete => self.delete_answered(&j),
         }
     }
 
@@ -1090,7 +1103,7 @@ impl Shell {
             self.dirty = true;
             return;
         }
-        let argv = ["pkexec", "/usr/libexec/gh0st-helper", "power", verb];
+        let argv = ["pkexec", HELPER, "power", verb];
         if self.start_job(JobKind::Power(restart), &argv) {
             self.bye = Some(restart);
             self.ask_switch = !restart;
@@ -1114,25 +1127,225 @@ impl Shell {
             HoldTick::Done(key) => {
                 self.dirty = true;
                 if self.held.contains(&key) {
-                    self.power = Some(Power::default());
+                    self.confirm = Some(Confirm::new(What::Restart));
                     self.swallow_release = Some(key);
                 }
             }
         }
-        let Some((act, key)) = self.power.as_mut().map(|p| p.tick(now)) else {
+        let Some((act, key)) = self.confirm.as_mut().map(|p| p.tick(now)) else {
             return;
         };
         match act {
-            power::Action::Redraw => self.dirty = true,
-            power::Action::Run => {
+            confirm::Action::Redraw => self.dirty = true,
+            confirm::Action::Run => {
                 self.dirty = true;
-                if key.is_some_and(|k| self.held.contains(&k)) {
-                    self.power = None;
-                    self.power_now(true);
+                let Some(key) = key.filter(|k| self.held.contains(k)) else {
+                    return;
+                };
+                match self.confirm.take().map(|c| c.what) {
+                    Some(What::Restart) => self.power_now(true),
+                    Some(What::Delete(target)) => {
+                        // Its repeats and release stay off home: 6 is Find.
+                        self.swallow_release = Some(key);
+                        self.start_delete(target);
+                    }
+                    None => {}
                 }
             }
             _ => {}
         }
+    }
+
+    /// The Store package app `file` came from, if the Store may remove it:
+    /// a catalog app whose dpkg file list holds its `.desktop`. Ours come
+    /// with Gh0st OS. Read as the menu opens, never at idle.
+    fn store_package(&self, file: &str) -> Option<String> {
+        let app = self.apps.iter().find(|a| a.file == file && !a.ours)?;
+        let catalog = store::Catalog::load()?;
+        delete::package_of(&catalog, app.id(), store::desktop_of)
+    }
+
+    /// Delete in home's menu: a Store app asks first, on a held chip. Any
+    /// other app says why not.
+    fn ask_delete(&mut self, target: Option<MenuTarget>) {
+        let Some(t) = target else {
+            return;
+        };
+        // A folder: Delete is dim, and Enter does nothing.
+        let Some(file) = t.app else {
+            return;
+        };
+        let name = t.name;
+        if let Some(d) = &self.deleting {
+            // An engine that died, or never started, wrote no end: with no
+            // job queued and none running, this one is over.
+            let over =
+                d.taken && !store::job_path().exists() && !gh0st_core::update::engine_running();
+            if !over {
+                let msg = format!("Still deleting {}", d.target.name);
+                self.toast(msg);
+                return;
+            }
+            self.deleting = None;
+            self.watch_store(false);
+        }
+        let Some(package) = t.package else {
+            let ours = self.apps.iter().any(|a| a.file == file && a.ours);
+            self.toast(if ours {
+                format!("{name} comes with Gh0st OS")
+            } else {
+                "Only Store apps can be deleted".into()
+            });
+            return;
+        };
+        let open = self.tasks.get(&file).is_some();
+        self.confirm = Some(Confirm::new(What::Delete(Target {
+            file,
+            name,
+            package,
+            open,
+        })));
+        self.dirty = true;
+    }
+
+    /// The chip was held to the end: the helper is asked with no password
+    /// first, as an app's call is. In the grace after the last one, that
+    /// is enough.
+    fn start_delete(&mut self, target: Target) {
+        self.deleting = Some(Deleting::new(target, store::State::load()));
+        self.run_delete(None);
+    }
+
+    /// Asks the helper to delete, with the password the card took.
+    fn run_delete(&mut self, input: Option<&[u8]>) {
+        let Some(d) = &self.deleting else {
+            self.prompts.remove(&Origin::Delete);
+            return;
+        };
+        let (package, name) = (d.target.package.clone(), d.target.name.clone());
+        if self.debug {
+            eprintln!("gh0st shell: delete {package}");
+        }
+        let started = match self.helper_argv() {
+            Some(mut argv) => {
+                argv.extend(["store-remove".to_string(), package]);
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                self.start_job_with(JobKind::Delete, &argv, input)
+            }
+            None => false,
+        };
+        if !started {
+            self.deleting = None;
+            self.prompts.remove(&Origin::Delete);
+            self.toast(format!("Couldn't delete {name}"));
+        }
+    }
+
+    /// The root helper through pkexec, or under `--sim` a test's stand-in
+    /// (`GH0ST_STORE_HELPER`). A sim without one runs nothing.
+    fn helper_argv(&self) -> Option<Vec<String>> {
+        if !self.sim {
+            return Some(vec!["pkexec".into(), HELPER.into()]);
+        }
+        std::env::var("GH0ST_STORE_HELPER").ok().map(|p| vec![p])
+    }
+
+    /// The helper answered `store-remove`: the engine has it, it wants the
+    /// password, or it failed.
+    fn delete_answered(&mut self, j: &Job) {
+        let Some(d) = &self.deleting else {
+            return;
+        };
+        let (name, cancelled) = (d.target.name.clone(), d.cancelled);
+        let out = j.output();
+        if self.debug {
+            eprintln!("gh0st shell: delete {name}: {:?} {}", j.code(), out.trim());
+        }
+        match delete::said(j.code(), &out) {
+            delete::Said::Taken => self.delete_taken(),
+            delete::Said::Password { wrong } if !cancelled => {
+                self.prompts.push(Ask {
+                    origin: Origin::Delete,
+                    kind: Kind::Password {
+                        reason: String::new(),
+                        retry: wrong,
+                    },
+                });
+                self.light_for_question();
+            }
+            // Esc took the card down meanwhile: nothing more to ask.
+            delete::Said::Password { .. } => self.deleting = None,
+            delete::Said::Locked(secs) => {
+                self.deleting = None;
+                self.prompts.remove(&Origin::Delete);
+                self.toast(format!("Too many tries. Wait {secs} s"));
+            }
+            delete::Said::Failed(why) => {
+                self.deleting = None;
+                self.prompts.remove(&Origin::Delete);
+                self.toast(format!("Couldn't delete {name}: {why}"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The helper took the delete: the engine runs it now. The app closes
+    /// first, and the engine's state says how the run ended.
+    fn delete_taken(&mut self) {
+        let Some(d) = self.deleting.as_mut() else {
+            return;
+        };
+        d.taken = true;
+        let (file, name) = (d.target.file.clone(), d.target.name.clone());
+        self.prompts.remove(&Origin::Delete);
+        if self.tasks.get(&file).is_some() {
+            self.tasks.close(&file, rt::now_ms());
+        }
+        self.watch_store(true);
+        self.toast(format!("Deleting {name}\u{2026}"));
+        // The engine may have ended before the watch began.
+        self.store_changed();
+    }
+
+    /// Esc on the password card, or a card that couldn't be shown. An
+    /// answer still on its way ends the delete, unless the helper took
+    /// the password already.
+    fn cancel_delete(&mut self) {
+        let asking = self.jobs.iter().any(|(k, _)| *k == JobKind::Delete);
+        let Some(d) = self.deleting.as_mut() else {
+            return;
+        };
+        if asking {
+            d.cancelled = true;
+        } else if !d.taken {
+            self.deleting = None;
+        }
+    }
+
+    /// Watches the Store engine's state while a delete runs, and nothing
+    /// at idle.
+    fn watch_store(&mut self, on: bool) {
+        self.watches.retain(|(w, _)| *w != Wake::Store);
+        #[cfg(target_os = "linux")]
+        if on && let Ok(w) = Watch::dirs(&[store::state_dir().as_path()]) {
+            self.watches.push((Wake::Store, w));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = on;
+    }
+
+    /// The Store engine's state changed: a delete that ended says how.
+    fn store_changed(&mut self) {
+        let Some(d) = &self.deleting else {
+            self.watch_store(false);
+            return;
+        };
+        let Some(words) = d.ended(&store::State::load()) else {
+            return;
+        };
+        self.deleting = None;
+        self.watch_store(false);
+        self.toast(words);
     }
 
     /// No password came with the unlock (the lock password is off), so
@@ -1470,8 +1683,9 @@ impl Shell {
             }
             Which::Keyring => {
                 self.keyring_open = false;
-                self.prompts
-                    .retain(|o| matches!(o, Origin::Portal(..) | Origin::Launch(_)));
+                self.prompts.retain(|o| {
+                    matches!(o, Origin::Portal(..) | Origin::Launch(_) | Origin::Delete)
+                });
             }
         }
         if self.screen == Screen::Prompt && self.prompts.is_empty() {
@@ -1682,6 +1896,7 @@ impl Shell {
                 }
                 Origin::Portal(id, verb) => self.answer_portal(id, verb, Answer::Deny),
                 Origin::Launch(file) => self.answer_launch(&file, None),
+                Origin::Delete => self.cancel_delete(),
                 _ => {}
             }
             self.prompts.done();
@@ -1763,6 +1978,16 @@ impl Shell {
                 self.prompts.done();
                 self.dirty = true;
             }
+            // The helper checks it, and counts the tries: not the lock's.
+            prompt::Action::Helper(mut pw) => {
+                let mut input = Vec::with_capacity(pw.len() + 1);
+                input.extend_from_slice(&pw);
+                input.push(b'\n');
+                password::wipe(&mut pw);
+                self.run_delete(Some(&input));
+                password::wipe(&mut input);
+                self.dirty = true;
+            }
             prompt::Action::Answer(origin, answer) => {
                 match origin {
                     Origin::Daemon(id) => {
@@ -1785,6 +2010,7 @@ impl Shell {
                     }
                     Origin::Portal(id, verb) => self.answer_portal(id, verb, Answer::Deny),
                     Origin::Launch(file) => self.answer_launch(&file, Some(Answer::Deny)),
+                    Origin::Delete => self.cancel_delete(),
                     _ => {}
                 }
                 if let Some(mut old) = self.prompt_input.take() {
@@ -2158,7 +2384,7 @@ impl Shell {
                     .then(|| self.esc_hold.at())
                     .flatten(),
                 (shell && self.screen == Screen::Home)
-                    .then(|| self.power.as_ref().and_then(Power::hold_at))
+                    .then(|| self.confirm.as_ref().and_then(Confirm::hold_at))
                     .flatten(),
                 self.dark_at(),
                 self.dim_at(),
@@ -2256,17 +2482,22 @@ impl Shell {
                 }
             }
             let (mut apps_changed, mut status_changed, mut notices_changed) = (false, false, false);
+            let mut store_changed = false;
             for (i, (wake, w)) in self.watches.iter().enumerate() {
                 if rt::readable(&fds[2 + i]) && w.drain() {
                     match wake {
                         Wake::Apps => apps_changed = true,
                         Wake::Status => status_changed = true,
                         Wake::Notices => notices_changed = true,
+                        Wake::Store => store_changed = true,
                     }
                 }
             }
             if notices_changed {
                 self.reload_notices(true);
+            }
+            if store_changed {
+                self.store_changed();
             }
             if apps_changed {
                 // Apps change in bursts while the Store installs; settle first.
@@ -3062,7 +3293,7 @@ impl Shell {
         self.full_flush = true;
         self.lock.rest();
         self.home_menu = None;
-        self.power = None;
+        self.confirm = None;
         self.lock_slide = None;
         self.esc_hold.cancel();
         self.switcher.cancel_hold();
@@ -3240,7 +3471,7 @@ impl Shell {
         self.lock.rest();
         self.probe_retried = false;
         self.home_menu = None;
-        self.power = None;
+        self.confirm = None;
         self.lock_slide = None;
         self.esc_hold.cancel();
         self.switcher.cancel_hold();
@@ -4048,10 +4279,14 @@ impl Shell {
 
     /// Opens home's menu on row `sel`, for what is selected.
     fn open_menu(&mut self, sel: usize) {
-        let target = self.home.selected().map(|e| MenuTarget {
-            pin: home::pin_key(e),
-            name: e.name.clone(),
-            app: (!e.is_folder).then(|| e.id.clone()),
+        let target = self.home.selected().map(|e| {
+            let app = (!e.is_folder).then(|| e.id.clone());
+            MenuTarget {
+                pin: home::pin_key(e),
+                name: e.name.clone(),
+                package: app.as_deref().and_then(|f| self.store_package(f)),
+                app,
+            }
         });
         let mut m = HomeMenu {
             sel: 0,
@@ -4312,8 +4547,8 @@ impl Shell {
             self.esc_hold.cancel();
             self.dirty = true;
         }
-        if self.screen == Screen::Home && self.power.is_some() {
-            self.power_key(&k, now);
+        if self.screen == Screen::Home && self.confirm.is_some() {
+            self.confirm_key(&k, now);
             return;
         }
         if k.is(code::TAB) && self.home_menu.is_none() {
@@ -4683,7 +4918,7 @@ impl Shell {
             return;
         }
         let home = self.screen == Screen::Home
-            && self.power.is_none()
+            && self.confirm.is_none()
             && self.home.mode() == Mode::Nav
             && y >= self.t.m.bar_h
             && y < self.t.m.height - self.t.m.hint_h;
@@ -4734,7 +4969,7 @@ impl Shell {
             Screen::Home
                 if self.home.mode() == Mode::Nav
                     && self.home_menu.is_none()
-                    && self.power.is_none() =>
+                    && self.confirm.is_none() =>
             {
                 self.home.top()
             }
@@ -4857,7 +5092,7 @@ impl Shell {
         let searching = self.screen == Screen::Home
             && self.home.mode() == Mode::Search
             && self.home_menu.is_none()
-            && self.power.is_none();
+            && self.confirm.is_none();
         if searching && widgets::search_bar_esc(&self.t).contains(x, y) {
             self.pointer_tap(code::ESC, now);
             return Press::Nothing;
@@ -4865,7 +5100,7 @@ impl Shell {
         match self.screen {
             // A row of the menu: selected now, run on the release.
             // On the folder's card a press does nothing; off it, it cancels.
-            Screen::Home if self.menu_card() && self.power.is_none() => {
+            Screen::Home if self.menu_card() && self.confirm.is_none() => {
                 if let Some(key) = FolderCard::hint_at(&self.t, x, y) {
                     self.pointer_tap(key, now);
                 } else if !FolderCard::rect(&self.t).contains(x, y) {
@@ -4873,7 +5108,7 @@ impl Shell {
                 }
                 Press::Nothing
             }
-            Screen::Home if self.home_menu.is_some() && self.power.is_none() => {
+            Screen::Home if self.home_menu.is_some() && self.confirm.is_none() => {
                 if let Some(i) = self.menu_place().row_at(x, y) {
                     let t = self.t;
                     if let Some(m) = self.home_menu.as_mut()
@@ -4889,7 +5124,7 @@ impl Shell {
                 Press::Nothing
             }
             // Off the chips, a press cancels the dialog: Esc never restarts.
-            Screen::Home if self.power.is_some() => {
+            Screen::Home if self.confirm.is_some() => {
                 self.pointer_tap(code::ESC, now);
                 Press::Nothing
             }
@@ -4980,7 +5215,7 @@ impl Shell {
                 let home = self.screen == Screen::Home
                     && !self.app_front()
                     && self.home_menu.is_none()
-                    && self.power.is_none();
+                    && self.confirm.is_none();
                 // The row centres the tile a press selects, so the release
                 // lands on another: there the press alone says which.
                 let row = self.home.layout() == Layout::Row;
@@ -4990,7 +5225,8 @@ impl Shell {
                 }
             }
             Press::MenuRow(i) => {
-                let open = self.screen == Screen::Home && !self.app_front() && self.power.is_none();
+                let open =
+                    self.screen == Screen::Home && !self.app_front() && self.confirm.is_none();
                 let on = self.menu_place().row_at(x, y) == Some(i);
                 let sel = self
                     .home_menu
@@ -5093,7 +5329,7 @@ impl Shell {
             return find(widgets::status_spots(&self.t, &bar_status(key)));
         }
         let front = match self.screen {
-            Screen::Home if self.power.is_none() => 0,
+            Screen::Home if self.confirm.is_none() => 0,
             Screen::Switcher => self.switcher.selected(),
             // The notifications lead with a back arrow, as an app's page.
             Screen::Notices => {
@@ -5203,16 +5439,16 @@ impl Shell {
         self.muted = Some(muted);
     }
 
-    fn power_key(&mut self, k: &Key, now: u64) {
-        let Some(p) = &mut self.power else {
+    fn confirm_key(&mut self, k: &Key, now: u64) {
+        let Some(p) = &mut self.confirm else {
             return;
         };
         match p.key(k, now) {
-            power::Action::None | power::Action::Run => {}
-            power::Action::Redraw => self.dirty = true,
-            power::Action::Hint(h) => self.toast(h),
-            power::Action::Close => {
-                self.power = None;
+            confirm::Action::None | confirm::Action::Run => {}
+            confirm::Action::Redraw => self.dirty = true,
+            confirm::Action::Hint(h) => self.toast(h),
+            confirm::Action::Close => {
+                self.confirm = None;
                 self.dirty = true;
             }
         }
@@ -5292,6 +5528,10 @@ impl Shell {
             None => "Pin".into(),
         };
         let app = target.and_then(|t| t.app.as_deref());
+        let delete = match target {
+            Some(t) if t.app.is_some() => format!("Delete {}", t.name),
+            _ => "Delete".into(),
+        };
         MenuAct::ALL
             .iter()
             .map(|&act| {
@@ -5305,6 +5545,7 @@ impl Shell {
                         },
                         "o",
                     ),
+                    MenuAct::Delete => (delete.clone(), String::new(), ""),
                     MenuAct::Layout => ("Layout".into(), self.home.layout().label().into(), "l"),
                     MenuAct::Find => ("Find".into(), String::new(), "s"),
                     MenuAct::Notices => (
@@ -5321,6 +5562,8 @@ impl Shell {
                 let dim = match act {
                     MenuAct::Pin => target.is_none(),
                     MenuAct::Folder => app.is_none(),
+                    // Only the Store's apps: Enter on another says why.
+                    MenuAct::Delete => target.is_none_or(|t| t.package.is_none()),
                     _ => false,
                 };
                 MenuLine {
@@ -5418,11 +5661,12 @@ impl Shell {
                 }
                 self.open_folder_card();
             }
+            MenuAct::Delete => self.ask_delete(target),
             MenuAct::Layout => self.step_layout(1),
             MenuAct::Find => self.home.start_search(),
             MenuAct::Notices => self.open_notices(Screen::Home),
             MenuAct::Lock => self.lock_now(rt::now_ms()),
-            MenuAct::Power => self.power = Some(Power::default()),
+            MenuAct::Power => self.confirm = Some(Confirm::new(What::Restart)),
         }
     }
 
@@ -5646,7 +5890,7 @@ impl Shell {
             self.toast(format!("{} needs a newer Gh0st OS", app.entry.name));
             return;
         };
-        self.power = None;
+        self.confirm = None;
         self.esc_hold.cancel();
         self.tab_down = None;
         let argv = child::argv(app, &self.terminal, files);
@@ -6292,7 +6536,7 @@ impl Shell {
         // A menu or a question belongs to the screen it was opened on.
         if self.screen != Screen::Home {
             self.home_menu = None;
-            self.power = None;
+            self.confirm = None;
             self.esc_hold.cancel();
         }
         if self.screen != Screen::Switcher {
@@ -6376,21 +6620,22 @@ impl Shell {
                 self.panel
                     .draw(&mut self.canvas, &t, &status, notify::now_secs());
             }
-            Screen::Home if self.power.is_some() => {
-                let status = Status {
-                    dock: &[],
-                    front: None,
-                    icon: "power",
-                    title: "Power",
-                    ..status
-                };
-                if let Some(p) = &self.power {
+            Screen::Home if self.confirm.is_some() => {
+                if let Some(p) = &self.confirm {
+                    let (icon, title) = p.what.bar();
+                    let status = Status {
+                        dock: &[],
+                        front: None,
+                        icon,
+                        title,
+                        ..status
+                    };
                     p.draw(&mut self.canvas, &t, &status);
                 }
             }
             _ => self.home.draw(&mut self.canvas, &t, &status, now),
         }
-        if self.screen == Screen::Home && self.power.is_none() {
+        if self.screen == Screen::Home && self.confirm.is_none() {
             self.draw_menu();
         }
         drop(dock);
@@ -7090,6 +7335,8 @@ mod tests {
 enum MenuAct {
     Pin,
     Folder,
+    /// A Store app, after a held confirm.
+    Delete,
     Layout,
     Find,
     /// Switch apps left the menu for this: it has 4 and Fn+K.
@@ -7100,9 +7347,10 @@ enum MenuAct {
 
 impl MenuAct {
     /// The rows, top to bottom.
-    const ALL: [MenuAct; 7] = [
+    const ALL: [MenuAct; 8] = [
         MenuAct::Pin,
         MenuAct::Folder,
+        MenuAct::Delete,
         MenuAct::Layout,
         MenuAct::Find,
         MenuAct::Notices,
@@ -7120,8 +7368,8 @@ struct HomeMenu {
     sel: usize,
     /// The first row shown: on the panel the last row scrolls into view.
     top: usize,
-    /// What Pin and Folder act on, fixed as the menu opens: a folder move
-    /// rescans, and the selection may land on the folder's tile.
+    /// What Pin, Folder and Delete act on, fixed as the menu opens: a
+    /// folder move rescans, and the selection may land on the folder's tile.
     target: Option<MenuTarget>,
     /// Home's folders as the menu opened, so one emptied by a step is
     /// still there to step back to.
@@ -7143,6 +7391,8 @@ struct MenuTarget {
     name: String,
     /// The app's desktop file. None: a folder.
     app: Option<String>,
+    /// The Store package the app came from: only those can be deleted.
+    package: Option<String>,
 }
 
 /// A row of home's menu, before `home` draws it.

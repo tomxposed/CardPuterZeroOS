@@ -3,6 +3,8 @@
 // Release builds abort on a panic, and here a panic takes the screen with it.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod confirm;
+pub mod delete;
 pub mod drives;
 pub mod folder_card;
 pub mod hold;

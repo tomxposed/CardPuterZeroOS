@@ -9,8 +9,9 @@
 //! Both env vars are optional.
 
 use gh0st_core::usage::{AppUsage, SystemUsage};
+use gh0st_shell::confirm::{Confirm, What};
+use gh0st_shell::delete::Target;
 use gh0st_shell::home::{self, Entry, Home, Icon, Layout, Size};
-use gh0st_shell::power::Power;
 use gh0st_shell::prompt::{self, Ask, Kind, Origin};
 use gh0st_shell::switcher::{self, Card, Switcher};
 use gh0st_ui::Canvas;
@@ -383,15 +384,18 @@ fn home_menu(t: &Theme, stock: Option<&Path>, sel: usize, card: Option<&str>) ->
         keys,
         dim: false,
     };
-    let rows = [
+    let mut rows = [
         row("Pin Store", None, None, "p"),
         row("Folder", Some("None"), None, "o"),
+        row("Delete Store", None, None, ""),
         row("Layout", Some("Grid"), None, "l"),
         row("Find", None, None, "s"),
         row("Notifications", None, Some("2"), ""),
         row("Lock", None, None, "Tab"),
         row("Power", None, None, "Esc"),
     ];
+    // The Store comes with Gh0st OS: only the Store's apps go.
+    rows[2].dim = true;
     let top = home::menu_top(home::menu_fit(t), rows.len(), sel, 0);
     home::draw_menu(&mut c, t, &rows, sel, top);
     if let Some(name) = card {
@@ -407,9 +411,9 @@ fn bye(t: &Theme, restart: bool, ask_switch: bool) -> Canvas {
     c
 }
 
-/// The power dialog over home, or Restart held 60% of the way.
-fn power(t: &Theme, held: bool) -> Canvas {
-    let mut p = Power::default();
+/// A held confirm over home, or its chip held 60% of the way.
+fn confirm(t: &Theme, what: What, held: bool) -> Canvas {
+    let mut p = Confirm::new(what);
     if held {
         let six = gh0st_core::keys::Key {
             code: 7,
@@ -424,11 +428,22 @@ fn power(t: &Theme, held: bool) -> Canvas {
         p.key(&six, 0);
         p.tick(420);
     }
-    let mut s = status(&[], None, "Power");
-    s.icon = "power";
+    let (icon, title) = p.what.bar();
+    let mut s = status(&[], None, title);
+    s.icon = icon;
     let mut c = new_canvas(t);
     p.draw(&mut c, t, &s);
     c
+}
+
+/// A Store app, open, as Delete asks about it.
+fn snake() -> What {
+    What::Delete(Target {
+        file: "snake.desktop".into(),
+        name: "Snake".into(),
+        package: "snake".into(),
+        open: true,
+    })
 }
 
 fn low_battery(t: &Theme, stock: Option<&Path>) -> Canvas {
@@ -633,11 +648,13 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
                     "lock-notices",
                     lock(&t, None, true, Some((Tone::Info, "2 notifications"))),
                 ),
-                ("home-menu-lock", home_menu(&t, stock, 5, None)),
+                ("home-menu-lock", home_menu(&t, stock, 6, None)),
                 ("home-menu-folder", home_menu(&t, stock, 1, None)),
+                ("home-menu-delete", home_menu(&t, stock, 2, None)),
                 ("home-folder-card", home_menu(&t, stock, 1, Some("Tools"))),
-                ("home-power", power(&t, false)),
-                ("home-power-hold", power(&t, true)),
+                ("home-power", confirm(&t, What::Restart, false)),
+                ("home-power-hold", confirm(&t, What::Restart, true)),
+                ("home-delete", confirm(&t, snake(), false)),
                 ("bye-off", bye(&t, false, false)),
                 ("bye-battery", bye(&t, false, true)),
                 ("bye-restart", bye(&t, true, false)),
@@ -677,6 +694,10 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
                 (
                     "prompt-stale",
                     ask(&t, Origin::Stale, password(""), 3, false, false),
+                ),
+                (
+                    "prompt-delete",
+                    ask(&t, Origin::Delete, password(""), 0, false, false),
                 ),
             ]);
         }

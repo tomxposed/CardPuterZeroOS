@@ -214,12 +214,17 @@ The engine reads `job` once and deletes it. The password has the helper's
   first", since Updates installs the system as a whole. Old lists are
   fetched again when a dependency is missing. The deb is deleted after.
 - **Remove.** Only an app the catalog lists, and only when apt's simulation
-  removes nothing else.
+  removes nothing else. The Store asks for one, and so does Delete in
+  home's menu (`docs/design.md`). The shell finds the package by the
+  `.desktop` in its dpkg file list, runs `store-remove`, and watches the
+  state folder only while the run lasts.
 - `state` gains `ended`, so two runs that end alike still differ.
 
 Tests: `crates/gh0st/tests/store_sim.rs` runs the engine with a fake curl
 that serves a folder for M5's servers, and a fake dpkg-deb, apt-get and
-apt-mark. Real installs were checked as root in the build container:
+apt-mark. `crates/gh0st/tests/delete_sim.rs` runs home's Delete in the
+shell against a stand-in helper. Real installs were checked as root in the
+build container:
 acidzero with its dependencies on empty lists in 23 s, zero-weather from the
 China mirror, an unlisted app and a system package refused, a removal.
 

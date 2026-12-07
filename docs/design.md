@@ -495,10 +495,10 @@ menu, then the page.
 
 ![Home](design/36-home.png)
 
-Home: 4 Apps, 6 Find, 8 the home menu (pin, folder, layout, find,
+Home: 4 Apps, 6 Find, 8 the home menu (pin, folder, delete, layout, find,
 notifications, lock, power). The menu scrolls where its rows don't fit,
-with a bar in the right margin, as an app's does. Pin and Folder act on
-what was selected when it opened. Enter opens the app. A tile carries a
+with a bar in the right margin, as an app's does. Pin, Folder and Delete
+act on what was selected when it opened. Enter opens the app. A tile carries a
 count from its app's notice: how many updates, or how many notices.
 
 An app can sit in a folder, picked in Settings > Apps > Folder or in
@@ -516,6 +516,13 @@ puts it first at its own level, in the order pinned: on home among the
 folders and the apps in none, in a folder among its apps. Pinning an app in
 a folder leaves the folder where it is. A pin whose app or folder is gone
 is skipped.
+
+Delete in the menu takes a Store app off the device. It asks first, by
+name ("Delete Snake?"), and 6 Delete is a held chip, as Restart. Then the
+password card every app shows for a root change, unless the user gave the
+password a moment ago. The app closes, the Store's engine removes it, and a
+toast says how that went. On an app that comes with Gh0st OS, or one the
+Store didn't install, the row is dim and Enter says why.
 
 Three layouts, picked in the menu or Settings: a grid of tiles, a list of
 rows, or one row as stock's slider. The row puts the selected app's card in
