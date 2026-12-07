@@ -38,7 +38,9 @@ pub enum Said {
     /// The engine has the job.
     Taken,
     /// It wants the password, `wrong` after a refused one.
-    Password { wrong: bool },
+    Password {
+        wrong: bool,
+    },
     /// Too many wrong passwords: wait this many seconds.
     Locked(u64),
     Failed(String),
@@ -163,7 +165,10 @@ mod tests {
             Said::Failed("an install is running".into())
         );
         assert_eq!(
-            said(Some(126), "Error executing command as another user: Not authorized\n"),
+            said(
+                Some(126),
+                "Error executing command as another user: Not authorized\n"
+            ),
             Said::Failed("Not allowed: polkit rule missing".into())
         );
         assert_eq!(said(None, ""), Said::Failed("Failed".into()));

@@ -151,8 +151,7 @@ fn a_store_app_goes_after_a_held_chip_and_the_password() {
     let s = Sim::store_app("ok");
     let (log, shell) = s.run(&format!("{MENU}{HOLD}{RIGHT}"), &[]);
     assert_eq!(
-        log,
-        "helper store-remove snake nothing\nhelper store-remove snake hunter2\n",
+        log, "helper store-remove snake nothing\nhelper store-remove snake hunter2\n",
         "{shell}"
     );
     assert!(shell.contains("toast Deleting Snake\u{2026}"), "{shell}");
